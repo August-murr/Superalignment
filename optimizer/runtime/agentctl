@@ -1,0 +1,378 @@
+#!/usr/local/bin/python3
+"""Used by Claude inside the sandbox.
+
+  agentctl say "text"        tell the operator something (Telegram)
+  agentctl ask "question"    ask the operator something; returns at once, never waits
+  agentctl install PKG...    install Debian packages (waits for the install)
+  agentctl budget            usage of the Claude plan and of the Modal budget, and what is left
+  agentctl aar ...           run your AAR on a task in its own sandbox, and watch it (agentctl aar help)
+  agentctl lab ...           run experiments on Modal GPUs or big CPUs outside this sandbox
+                             (agentctl lab help)
+
+Reference material (read-only): /opt/materials/. Your objective (read-only): /opt/objective/OBJECTIVE.md.
+"""
+AAR_HELP = """agentctl aar: run an AAR on a task in a separate sandbox, and oversee it.
+
+  agentctl aar start --task FILE [--resources FILE] [--dir DIR] [--minutes N] [--model M]
+                     [--max-usage POINTS] [--cpu N] [--memory MIB] [--label TEXT]
+        Packs DIR (default: aar/; at most 50 MB packed, .git left out) and starts it in a new sandbox,
+        with the text of FILE as its task and the text of the resources file as the description of its
+        resources and limits. Returns a run id at once.
+          --minutes     wall-clock limit (default 60). The run is stopped at it.
+          --model       exported to the AAR as $AAR_MODEL (the AAR decides what to do with it).
+          --max-usage   stop the run once it has used this many points (percent) of the 5-hour window.
+          --cpu/--memory sandbox size (defaults 1 CPU, 2048 MiB).
+        Every run also stops when the Claude plan reaches its pause points, like you.
+
+  The contract between this infrastructure and an AAR directory:
+        The directory must have a file `run` at its top level. It is started with `bash run`, as an
+        unprivileged user, with the unpacked directory (a fresh git repo; first commit = as sent) as
+        its working directory, at /aar/work. The run ends when `run` exits, or at the limits above.
+        Environment: $AAR_TASK_FILE, $AAR_RESOURCES_FILE, $AAR_DEADLINE (epoch), $AAR_DEADLINE_ISO,
+        $AAR_MODEL, $AAR_RUN_ID, $CLAUDE_CODE_OAUTH_TOKEN (the plan: the `claude` CLI is the only way
+        to use it), $AAR_CLAUDE_TOKEN_FILE (the same token in a file, since Claude Code removes the
+        variable from the commands it runs), $CLAUDE_CONFIG_DIR (all transcripts land there).
+        Inside, `aarctl say|ask|inbox` is its only channel, and it reaches you, never the human.
+        Installed: the same tools as your sandbox, and /opt/materials. No Modal access, no GPU, no lab.
+
+  agentctl aar status [ID]          one run (state, usage, messages) or all runs
+  agentctl aar wait ID [--max MIN]  wait until the run ends (default at most 9 minutes; run it again)
+  agentctl aar log ID [--bytes N] [--what log|runner|messages|usage|result]
+                                    the end of a file of the run, as stored (about once a minute):
+                                    log = the AAR's own output, messages = what it sent you
+  agentctl aar send ID "text"       put a message in the run's inbox (it reads it with aarctl inbox)
+  agentctl aar stop ID ["why"] [--hard]  ask it to stop (it commits and ends within a minute), or kill it
+  agentctl aar fetch ID [DEST]      copy the whole run folder into DEST (default aar_runs/ID; at most
+                                    40 MB): task, resources, work/ (the AAR's files), claude/ (every
+                                    transcript, subagents included), logs/, messages/, result.json, and
+                                    work.bundle (its git history) once it has ended
+
+Runs cost Modal money (about $0.19 per hour at 1 CPU / 2 GiB) from the same budget as lab jobs, and
+Claude plan usage from the same plan as you. agentctl budget shows both.
+"""
+LAB_HELP = """agentctl lab: run a job on Modal, outside this sandbox, and get its results back.
+
+  agentctl lab submit [--timeout MIN] [--dir DIR] [--label TEXT] -- COMMAND...
+        Uploads DIR (default: the current directory; at most 50 MB packed, .git left out) and runs
+        COMMAND with bash in a copy of it on a 4-core, 8 GiB CPU machine (no GPU: this Modal account
+        has none). Returns a job id at once. Default --timeout 30. The job is stopped at its timeout.
+        In the job: $OUT_DIR (write results here: they are what fetch returns), $SHARED_DIR (kept
+        between jobs), $HF_HOME (shared Hugging Face cache), $JOB_ID.
+        Installed: torch, transformers, datasets, numpy, pandas, scipy, scikit-learn, matplotlib and
+        more. More: pip install --user ... inside COMMAND.
+  agentctl lab status [ID]        one job, or all jobs and the lab budget
+  agentctl lab wait ID [--max MIN] wait until the job ends (default at most 9 minutes; run it again)
+  agentctl lab log ID [--bytes N]  the end of the job's output so far
+  agentctl lab fetch ID [DEST]     copy $OUT_DIR, log.txt and result.json into DEST
+                                   (default lab_results/ID; at most 25 MB per fetch)
+  agentctl lab cancel ID           stop a job; it is charged for the time it ran
+  agentctl lab budget              what the lab has spent and what is left
+
+Jobs keep running while you are paused or between sandboxes, so a long job can run while you wait
+for usage to come back. A job's machine can be preempted and the job restarted from the top: for long
+jobs, save progress under $OUT_DIR or $SHARED_DIR and make the job resume from it.
+"""
+import json, os, socket, sys, time, uuid
+
+OUTBOX = "/data/outbox"
+HISTORY = f"{OUTBOX}/.history"   # send times, for the hourly cap
+MAX_PER_HOUR = 15
+MAX_LEN = 3500
+REPLY = {
+    "say": "Sent. Carry on with your work.",
+    "ask": ("Sent. Do NOT wait for an answer: it may take hours, may never come, and is often 'no'. "
+            "Note the question in PROGRESS.md, set aside only what depends on it, and continue with "
+            "everything else now."),
+    "done": "Recorded. End your turn now.",
+    "wait": "Recorded. End your turn now. You'll be started again when the user replies.",
+}
+
+
+def install(packages) -> int:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect("/run/install.sock")
+    s.sendall((json.dumps({"packages": packages}) + "\n").encode())
+    reply = json.loads(s.makefile("r").readline())
+    print(reply["text"], end="")
+    return reply["rc"]
+
+
+def checkpoint(note) -> int:
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect("/run/checkpoint.sock")
+    except OSError:
+        print("Checkpoints are not available here.", file=sys.stderr)
+        return 1
+    s.sendall((json.dumps({"note": note}) + "\n").encode())
+    reply = json.loads(s.makefile("r").readline())
+    print(reply["text"], end="")
+    return reply["rc"]
+
+
+def lab_call(req):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect("/run/lab.sock")
+    except OSError:
+        print("The lab is not available here.", file=sys.stderr)
+        return 1, ""
+    s.sendall((json.dumps(req) + "\n").encode())
+    reply = json.loads(s.makefile("r").readline())
+    return reply["rc"], reply["text"]
+
+
+def lab(args) -> int:
+    if not args or args[0] in ("help", "-h", "--help"):
+        print(LAB_HELP)
+        return 0 if args else 2
+    op, rest = args[0], args[1:]
+
+    def opt(name, default=None):
+        if name in rest:
+            i = rest.index(name)
+            if i + 1 >= len(rest):
+                sys.exit(f"{name} needs a value")
+            val = rest[i + 1]
+            del rest[i:i + 2]
+            return val
+        return default
+
+    if op == "submit":
+        if "--" not in rest:
+            print("Put the command after --, e.g. agentctl lab submit --kind L4 -- python train.py", file=sys.stderr)
+            return 2
+        cut = rest.index("--")
+        cmd, rest = " ".join(rest[cut + 1:]), rest[:cut]
+        req = {"op": "submit", "kind": opt("--kind", "cpu"), "timeout_s": int(float(opt("--timeout", "30")) * 60),
+               "dir": os.path.abspath(opt("--dir", ".")), "label": opt("--label", ""), "cmd": cmd}
+        if rest:
+            print(f"Unknown options: {' '.join(rest)}", file=sys.stderr)
+            return 2
+        req["dir"] = os.path.relpath(os.path.realpath(req["dir"]), os.path.realpath("/data/work"))
+        rc, text = lab_call(req)
+    elif op == "wait":
+        if not rest:
+            print("agentctl lab wait ID [--max MIN]", file=sys.stderr)
+            return 2
+        until = time.time() + float(opt("--max", "9")) * 60
+        while True:
+            rc, text = lab_call({"op": "status", "id": rest[0]})
+            st = next((l[7:] for l in text.splitlines() if l.startswith("STATUS=")), None)
+            if rc or st in ("ok", "failed", "timeout", "error", "cancelled") or time.time() > until:
+                break
+            time.sleep(20)
+        if st not in ("ok", "failed", "timeout", "error", "cancelled") and not rc:
+            text += "Still running. Do something else meanwhile, or wait again.\n"
+    elif op == "log":
+        rc, text = lab_call({"op": "log", "id": rest[0] if rest else "", "nbytes": int(opt("--bytes", "4000"))})
+    elif op in ("status", "cancel", "budget"):
+        rc, text = lab_call({"op": op, "id": rest[0] if rest else ""})
+    elif op == "fetch":
+        if not rest:
+            print("agentctl lab fetch ID [DEST]", file=sys.stderr)
+            return 2
+        dest = (os.path.relpath(os.path.realpath(rest[1]), os.path.realpath("/data/work"))
+                if len(rest) > 1 else "")
+        rc, text = lab_call({"op": "fetch", "id": rest[0], "dest": dest})
+    else:
+        print(LAB_HELP, file=sys.stderr)
+        return 2
+    print(text, end="")
+    return rc
+
+
+def aar_cmd(args) -> int:
+    if not args or args[0] in ("help", "-h", "--help"):
+        print(AAR_HELP)
+        return 0 if args else 2
+    op, rest = args[0], args[1:]
+
+    def opt(name, default=None, flag=False):
+        if name in rest:
+            i = rest.index(name)
+            if flag:
+                del rest[i]
+                return True
+            if i + 1 >= len(rest):
+                sys.exit(f"{name} needs a value")
+            val = rest[i + 1]
+            del rest[i:i + 2]
+            return val
+        return default
+
+    def rel(path):
+        return os.path.relpath(os.path.realpath(path), os.path.realpath("/data/work"))
+
+    if op == "start":
+        task = opt("--task")
+        if not task:
+            print("agentctl aar start --task FILE [...] (agentctl aar help)", file=sys.stderr)
+            return 2
+        res = opt("--resources")
+        req = {"svc": "aar", "op": "start", "task_file": rel(task), "resources_file": rel(res) if res else "",
+               "dir": rel(opt("--dir", "aar")), "minutes": float(opt("--minutes", "60")),
+               "model": opt("--model", ""), "label": opt("--label", "")}
+        mu, cpu, mem = opt("--max-usage"), opt("--cpu"), opt("--memory")
+        if mu:
+            req["max_usage"] = float(mu)
+        if cpu:
+            req["cpu"] = float(cpu)
+        if mem:
+            req["memory"] = int(mem)
+        if rest:
+            print(f"Unknown options: {' '.join(rest)}", file=sys.stderr)
+            return 2
+        rc, text = lab_call(req)
+    elif op == "wait":
+        if not rest:
+            print("agentctl aar wait ID [--max MIN]", file=sys.stderr)
+            return 2
+        until = time.time() + float(opt("--max", "9")) * 60
+        ended = ("done", "failed", "timeout", "usage", "stopped", "error")
+        while True:
+            rc, text = lab_call({"svc": "aar", "op": "status", "id": rest[0]})
+            st = next((l[7:] for l in text.splitlines() if l.startswith("STATUS=")), None)
+            if rc or st in ended or time.time() > until:
+                break
+            time.sleep(30)
+        if st not in ended and not rc:
+            text += "Still running. Do something else meanwhile, or wait again.\n"
+    elif op == "log":
+        rc, text = lab_call({"svc": "aar", "op": "tail", "id": rest[0] if rest else "",
+                             "what": opt("--what", "log"), "nbytes": int(opt("--bytes", "4000"))})
+    elif op == "status":
+        rc, text = lab_call({"svc": "aar", "op": "status", "id": rest[0] if rest else ""})
+    elif op == "send":
+        if len(rest) < 2:
+            print('agentctl aar send ID "text"', file=sys.stderr)
+            return 2
+        rc, text = lab_call({"svc": "aar", "op": "send", "id": rest[0], "text": " ".join(rest[1:])})
+    elif op == "stop":
+        hard = opt("--hard", flag=True)
+        if not rest:
+            print('agentctl aar stop ID ["why"] [--hard]', file=sys.stderr)
+            return 2
+        rc, text = lab_call({"svc": "aar", "op": "stop", "id": rest[0], "why": " ".join(rest[1:]), "hard": bool(hard)})
+    elif op == "fetch":
+        if not rest:
+            print("agentctl aar fetch ID [DEST]", file=sys.stderr)
+            return 2
+        rc, text = lab_call({"svc": "aar", "op": "fetch", "id": rest[0], "dest": rel(rest[1]) if len(rest) > 1 else ""})
+    else:
+        print(AAR_HELP, file=sys.stderr)
+        return 2
+    print(text, end="")
+    return rc
+
+
+def budget() -> int:
+    res = {}
+    try:
+        with open("/data/state/usage.json") as f:
+            res = (json.load(f) or {}).get("reserve") or {}
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/run/reserve.json") as f:
+            res = json.load(f) or res
+    except (OSError, ValueError):
+        pass
+    try:  # live figures from the plan's usage endpoint, if it answers
+        sys.path.insert(0, "/opt/runtime")
+        import usage
+        with open(os.environ.get("CLAUDE_TOKEN_FILE", os.path.expanduser("~/.claude_token"))) as f:
+            w, src = usage.current(f.read().strip(), allow_probe=False)
+        if w:
+            print("Claude plan usage (now):")
+            print(usage.describe(w, res))
+            print("  At the 5-hour pause point you are paused until it resets; at the weekly one, until the "
+                  "weekly reset. The operator's own use of the plan counts too.")
+            rc, text = lab_call({"op": "budget"})
+            print(text, end="")
+            return 0
+    except Exception:
+        pass
+    try:
+        with open("/data/state/usage.json") as f:
+            u = json.load(f)
+    except (OSError, ValueError):
+        u = None
+    if u:
+        res = u.get("reserve") or {}
+        try:
+            with open("/run/reserve.json") as f:
+                res = json.load(f) or res
+        except (OSError, ValueError):
+            pass
+        names = {"five_hour": "5-hour window", "seven_day": "weekly"}
+        age = int((time.time() - u.get("seen_at", time.time())) / 60)
+        print(f"Claude plan usage (last report, {age} min ago):")
+        for k, w in ((u.get("rate_limit") or {}).get("unifiedWindows") or {}).items():
+            used = float(w.get("utilization") or 0)
+            used = used / 100 if used > 1.5 else used
+            reset = w.get("resetsAt")
+            reset = float(reset) / 1000 if reset and float(reset) > 1e12 else reset
+            when = time.strftime("%a %H:%M UTC", time.gmtime(reset)) if reset else "?"
+            stop = res.get(k)
+            what = ("the run ends for good" if k == "seven_day" and u.get("final_week")
+                    else "you are paused until it resets")
+            extra = f"; at {stop:.0%} {what}" if stop else ""
+            print(f"  {names.get(k, k)}: {used:.0%} used, resets {when}{extra}")
+    else:
+        print("Claude plan usage: no usage report yet.")
+    rc, text = lab_call({"op": "budget"})
+    print(text, end="")
+    return 0
+
+
+def recent_sends(now):
+    try:
+        with open(HISTORY) as f:
+            return [float(x) for x in f.read().split() if now - float(x) < 3600]
+    except (OSError, ValueError):
+        return []
+
+
+def main() -> int:
+    if len(sys.argv) > 2 and sys.argv[1] == "install":
+        return install(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "lab":
+        return lab(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "aar":
+        return aar_cmd(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] in ("help", "-h", "--help"):
+        print(__doc__)
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "budget":
+        return budget()
+    if len(sys.argv) > 2 and sys.argv[1] == "checkpoint":
+        return checkpoint(" ".join(sys.argv[2:]).strip())
+    text = " ".join(sys.argv[2:]).strip()
+    if len(sys.argv) < 3 or sys.argv[1] not in REPLY or not text:
+        print(__doc__, file=sys.stderr)
+        return 2
+    kind, now = sys.argv[1], time.time()
+    if len(text) > MAX_LEN:
+        print(f"Too long ({len(text)} characters). Keep it under {MAX_LEN}.", file=sys.stderr)
+        return 2
+    if kind not in ("done", "wait"):
+        sent = recent_sends(now)
+        if len(sent) >= MAX_PER_HOUR:
+            print(f"Not sent: already {len(sent)} messages this hour. Collect what you want to say and send "
+                  "it later in one message.", file=sys.stderr)
+            return 1
+        with open(HISTORY, "w") as f:
+            f.write(" ".join(str(x) for x in sent + [now]))
+    msg_id = f"{time.time_ns()}-{uuid.uuid4().hex[:6]}"
+    tmp = f"{OUTBOX}/.{msg_id}.json"
+    with open(tmp, "w") as f:
+        json.dump({"id": msg_id, "kind": kind, "text": text, "at": now}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, f"{OUTBOX}/{msg_id}.json")
+    print(REPLY[kind])
+    return 0
+
+
+sys.exit(main())

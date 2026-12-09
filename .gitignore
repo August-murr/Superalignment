@@ -1,0 +1,11 @@
+# Secrets: never commit
+.env
+optimizer/.env
+# Local environments and caches
+optimizer/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# Copies of task repos and AAR runs made by ./opt pull and ./opt aar --fetch
+optimizer/pulled/
+optimizer/local-tests/

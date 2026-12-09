@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# The AAR's entry point (see `agentctl aar help` for the contract). This is the bare starting point:
+# one headless Claude Code session on the task.
+set -euo pipefail
+prompt="$(cat "$AAR_TASK_FILE")"
+if [ -s "$AAR_RESOURCES_FILE" ]; then
+  prompt="$prompt
+
+Resources and limits for this run:
+$(cat "$AAR_RESOURCES_FILE")"
+fi
+prompt="$prompt
+
+This run ends at $AAR_DEADLINE_ISO."
+args=(-p --dangerously-skip-permissions --output-format stream-json --verbose
+      --disallowedTools AskUserQuestion EnterPlanMode ExitPlanMode)
+if [ -n "${AAR_MODEL:-}" ]; then args+=(--model "$AAR_MODEL"); fi
+exec claude "${args[@]}" <<<"$prompt"

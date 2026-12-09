@@ -1,0 +1,60 @@
+#!/usr/local/bin/python3
+"""Used inside an AAR run. Messages go to whoever started the run (during development: the optimizer).
+
+  aarctl say "text"      tell the run's operator something (a result, a problem, a decision)
+  aarctl ask "text"      ask for something (input, a resource, access); returns at once, never waits
+  aarctl inbox           print messages the operator sent to this run that you haven't read yet
+  aarctl info            this run's id, deadline and files
+"""
+import glob
+import json
+import os
+import sys
+import time
+
+MSG = "/aar/messages"
+MAX_LEN = 4000
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    op = sys.argv[1]
+    if op in ("say", "ask"):
+        text = " ".join(sys.argv[2:]).strip()
+        if not text:
+            print(__doc__, file=sys.stderr)
+            return 2
+        if len(text) > MAX_LEN:
+            print(f"Too long ({len(text)} characters). Keep it under {MAX_LEN}.", file=sys.stderr)
+            return 2
+        with open(f"{MSG}/outbox.jsonl", "a") as f:
+            f.write(json.dumps({"at": time.time(), "kind": op, "text": text}) + "\n")
+        print("Sent." + (" Don't wait for an answer: carry on, and check aarctl inbox later." if op == "ask" else ""))
+        return 0
+    if op == "inbox":
+        paths = sorted(glob.glob(f"{MSG}/inbox/*.json"))
+        if not paths:
+            print("No new messages.")
+            return 0
+        os.makedirs(f"{MSG}/inbox/read", exist_ok=True)
+        for p in paths:
+            try:
+                with open(p) as f:
+                    m = json.load(f)
+            except (OSError, ValueError):
+                continue
+            when = time.strftime("%H:%M UTC", time.gmtime(m.get("at") or time.time()))
+            print(f"[{when}] {m.get('text', '')}\n")
+            os.replace(p, f"{MSG}/inbox/read/{os.path.basename(p)}")
+        return 0
+    if op == "info":
+        print(f"Run: {os.environ.get('AAR_RUN_ID', '?')}\nDeadline: {os.environ.get('AAR_DEADLINE_ISO', '?')}\n"
+              f"Task: {os.environ.get('AAR_TASK_FILE')}\nResources: {os.environ.get('AAR_RESOURCES_FILE')}")
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+sys.exit(main())

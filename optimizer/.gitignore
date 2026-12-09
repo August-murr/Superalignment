@@ -1,0 +1,4 @@
+# Copies of task repos made by ./opt pull
+pulled/
+# Personal test tasks and their logs, not published
+local-tests/
