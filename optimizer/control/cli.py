@@ -262,7 +262,7 @@ def cmd_status(a):
         print(f"  updated {ago(r.get('updated_at'))} | conversation lost {r.get('lost_context', 0)}x")
         if st == "waiting":
             print("  waiting for your reply on Telegram; your reply starts it again")
-        if r.get("resume_at") and st in ("paused", "limited"):
+        if r.get("resume_at") and st in ("paused", "limited", "resting"):
             note = "starts again automatically" if t.get("desired") == "running" else "will not restart (stopped)"
             print(f"  sleeping until {utc(r['resume_at'])} ({ago(r['resume_at'])}), then {note}")
         for n, w in ((r.get("rate_limit") or {}).get("unifiedWindows") or {}).items():
@@ -327,8 +327,10 @@ def cmd_grant(a):
         sys.exit("Use an environment variable name like OPENROUTER_API_KEY.")
     grants = [g for g in (sbx.state().get("grants") or []) if g != var]
     sb = sbx.alive()
+    aar_grants = [g for g in (sbx.state().get("aar_grants") or []) if g != var]
     if a.remove:
         sbx.state()["grants"] = grants
+        sbx.state()["aar_grants"] = aar_grants
         subprocess.run([sys.executable, "-m", "modal", "secret", "delete", "-y", names.grant_secret(var)],
                        capture_output=True)
         note = (f"The user removed {var}. Running sandboxes keep it until they restart; don't rely on it.")
@@ -339,8 +341,13 @@ def cmd_grant(a):
             sys.exit("Empty value, nothing changed.")
         put_secret(names.grant_secret(var), {var: value})
         sbx.state()["grants"] = grants + [var]
+        sbx.state()["aar_grants"] = aar_grants + ([var] if a.aar else [])
         note = (f"The user granted {var}. It is in ~/.grants.env: in each command that needs it, start with "
                 f"`source ~/.grants.env && ...` and use ${var}. Don't print it or write it into files or commits.")
+        if a.aar:
+            note += f" Your AAR runs may have it too: agentctl aar start --grant {var}."
+        if a.note_file:
+            note += "\n\n" + Path(a.note_file).read_text()
         if sb:  # hand it to the running sandbox now, through stdin, not a command line
             p = sb.exec("python3", "-c", (
                 "import sys,shlex,os,pwd;k,v=sys.argv[1],sys.stdin.read();f='/home/agent/.grants.env';"
@@ -358,6 +365,12 @@ def cmd_grant(a):
         msg_id = f"grant-{time.time_ns()}"
         sb.filesystem.write_text(json.dumps({"id": msg_id, "text": note, "at": time.time()}), f"/data/inbox/{msg_id}.json")
         print(f"Told '{task_id}'.")
+    elif not sb:  # asleep: the note waits in its inbox and is handed over at its next start
+        from . import messages
+        for key, t in sbx.state().items():
+            if key.startswith("task:") and t.get("desired") == "running":
+                messages.queue_inbox(key[5:], f"grant-{time.time_ns()}", note, time.time())
+                print(f"Queued for '{key[5:]}' (asleep).")
 
 
 def cmd_budget(a):
@@ -371,6 +384,11 @@ def cmd_budget(a):
     sb = sbx.alive()
     if sb:  # the running sandbox picks it up at its next usage report
         sb.filesystem.write_text(json.dumps(res), "/run/reserve.json")
+    from . import aar
+    for run_id, r in aar.runs().items():  # AAR runs stop at the same points
+        asb = aar._sandbox(r) if r.get("status") not in aar.ENDED else None
+        if asb:
+            asb.filesystem.write_text(json.dumps(res), "/run/reserve.json")
     print(f"Pause points: 5-hour {res['five_hour']:.0%}, weekly {res['seven_day']:.0%}")
 
 
@@ -549,6 +567,8 @@ def main():
     p = add("grant", cmd_grant, "give Claude a key, e.g. ./opt grant OPENROUTER_API_KEY", task=False)
     p.add_argument("name")
     p.add_argument("--remove", action="store_true")
+    p.add_argument("--aar", action="store_true", help="AAR runs may have it too, when the optimizer asks")
+    p.add_argument("--note-file", help="text added to the message Claude gets about the key")
     p.add_argument("--stdin", action="store_true", help="read the value from stdin instead of asking")
     p = add("start", cmd_start, "start a new task")
     p.add_argument("--prompt-file")

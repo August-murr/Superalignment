@@ -172,3 +172,16 @@ def test_usage_from_stream_rate_limit_event():
 def test_usage_describe_mentions_pause_points():
     text = usage.describe({"five_hour": {"utilization": 0.5, "resetsAt": time.time()}}, {"five_hour": 0.9})
     assert "50% used" in text and "pause point 90%" in text
+
+
+def test_grants_only_when_allowed_for_aar_and_asked_for(env):
+    state, files, boxes = env
+    state.update(grants=["KAGGLE_API_TOKEN", "OTHER_KEY"], aar_grants=["KAGGLE_API_TOKEN"])
+    ok, text, _ = aar.start("opt", b"tar", "t", "", 10, grants=["OTHER_KEY"])
+    assert not ok and "OTHER_KEY" in text
+    ok, _, plain = aar.start("opt", b"tar", "t", "", 10)
+    ok, _, rid = aar.start("opt", b"tar", "t", "", 10, grants=["KAGGLE_API_TOKEN"])
+    secrets = lambda i: boxes[state[f"aarrun:{i}"]["sandbox_id"]][1]["secrets"]
+    assert secrets(plain) == [aar.names.CLAUDE_SECRET]
+    assert secrets(rid) == [aar.names.CLAUDE_SECRET, aar.names.grant_secret("KAGGLE_API_TOKEN")]
+    assert json.loads(files[f"opt/{rid}/spec.json"])["grants"] == ["KAGGLE_API_TOKEN"]

@@ -6,6 +6,11 @@
   agentctl install PKG...    install Debian packages (waits for the install)
   agentctl budget            usage of the Claude plan and of the Modal budget, and what is left
   agentctl aar ...           run your AAR on a task in its own sandbox, and watch it (agentctl aar help)
+  agentctl rest HOURS "what you are waiting for"
+                             shut this sandbox down for a while (0.5 to 12 hours) and end your turn. It
+                             costs nothing meanwhile. You wake in the same conversation at that time, or
+                             within minutes if the operator writes. Kaggle jobs, AAR runs and lab jobs go
+                             on; everything running in this sandbox, background commands included, ends.
   agentctl lab ...           run experiments on Modal GPUs or big CPUs outside this sandbox
                              (agentctl lab help)
 
@@ -14,7 +19,7 @@ Reference material (read-only): /opt/materials/. Your objective (read-only): /op
 AAR_HELP = """agentctl aar: run an AAR on a task in a separate sandbox, and oversee it.
 
   agentctl aar start --task FILE [--resources FILE] [--dir DIR] [--minutes N] [--model M]
-                     [--max-usage POINTS] [--cpu N] [--memory MIB] [--label TEXT]
+                     [--max-usage POINTS] [--cpu N] [--memory MIB] [--label TEXT] [--grant VAR]
         Packs DIR (default: aar/; at most 50 MB packed, .git left out) and starts it in a new sandbox,
         with the text of FILE as its task and the text of the resources file as the description of its
         resources and limits. Returns a run id at once.
@@ -22,6 +27,8 @@ AAR_HELP = """agentctl aar: run an AAR on a task in a separate sandbox, and over
           --model       exported to the AAR as $AAR_MODEL (the AAR decides what to do with it).
           --max-usage   stop the run once it has used this many points (percent) of the 5-hour window.
           --cpu/--memory sandbox size (defaults 1 CPU, 2048 MiB).
+          --grant       give the run a key the operator allowed for AAR runs, as an environment variable
+                        (comma-separated for several). Without it the run doesn't have the key.
         Every run also stops when the Claude plan reaches its pause points, like you.
 
   The contract between this infrastructure and an AAR directory:
@@ -33,7 +40,7 @@ AAR_HELP = """agentctl aar: run an AAR on a task in a separate sandbox, and over
         to use it), $AAR_CLAUDE_TOKEN_FILE (the same token in a file, since Claude Code removes the
         variable from the commands it runs), $CLAUDE_CONFIG_DIR (all transcripts land there).
         Inside, `aarctl say|ask|inbox` is its only channel, and it reaches you, never the human.
-        Installed: the same tools as your sandbox, and /opt/materials. No Modal access, no GPU, no lab.
+        Installed: the same tools as your sandbox, and /opt/materials. No Modal access, no lab.
 
   agentctl aar status [ID]          one run (state, usage, messages) or all runs
   agentctl aar wait ID [--max MIN]  wait until the run ends (default at most 9 minutes; run it again)
@@ -213,6 +220,7 @@ def aar_cmd(args) -> int:
         req = {"svc": "aar", "op": "start", "task_file": rel(task), "resources_file": rel(res) if res else "",
                "dir": rel(opt("--dir", "aar")), "minutes": float(opt("--minutes", "60")),
                "model": opt("--model", ""), "label": opt("--label", "")}
+        req["grants"] = [g for g in opt("--grant", "").split(",") if g]
         mu, cpu, mem = opt("--max-usage"), opt("--cpu"), opt("--memory")
         if mu:
             req["max_usage"] = float(mu)
@@ -334,7 +342,28 @@ def recent_sends(now):
         return []
 
 
+def rest(args) -> int:
+    try:
+        hours, why = float(args[0]), " ".join(args[1:]).strip()
+    except (IndexError, ValueError):
+        hours, why = 0, ""
+    if not 0.5 <= hours <= 12 or not why:
+        print('agentctl rest HOURS "what you are waiting for"   (0.5 to 12 hours)', file=sys.stderr)
+        return 2
+    now = time.time()
+    msg_id = f"{time.time_ns()}-{uuid.uuid4().hex[:6]}"
+    tmp = f"{OUTBOX}/.{msg_id}.json"
+    with open(tmp, "w") as f:
+        json.dump({"id": msg_id, "kind": "rest", "hours": hours, "text": why[:300], "at": now}, f)
+    os.replace(tmp, f"{OUTBOX}/{msg_id}.json")
+    print("Recorded. Commit your work, then end your turn: the sandbox shuts down when it ends, and you wake around "
+          f"{time.strftime('%a %H:%M UTC', time.gmtime(now + hours * 3600))}.")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "rest":
+        return rest(sys.argv[2:])
     if len(sys.argv) > 2 and sys.argv[1] == "install":
         return install(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "lab":

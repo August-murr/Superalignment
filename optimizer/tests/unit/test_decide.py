@@ -49,3 +49,10 @@ def test_waiting_starts_only_when_you_replied():
     assert act(run={"status": "waiting"}) == "wait"
     assert decide(ON, {"status": "waiting"}, NOW, False, has_messages=True)[0] == "start"
     assert decide(ON, {"status": "waiting"}, NOW, True, has_messages=True)[0] == "nothing"
+
+
+def test_resting_waits_until_its_time_or_a_message():
+    run = {"status": "resting", "resume_at": NOW + 3600}
+    assert act(run=run) == "wait"
+    assert decide(ON, run, NOW, False, has_messages=True) == ("start", "you wrote to it")
+    assert act(run={"status": "resting", "resume_at": NOW - RESTART_SLACK - 1}) == "start"

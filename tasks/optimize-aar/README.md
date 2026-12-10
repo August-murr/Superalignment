@@ -24,10 +24,10 @@ From `optimizer/`, after filling in `optimizer/.env`:
 ./opt telegram                  # message your bot first, then run this
 ./opt usage                     # check that live usage can be read, and from which source
 
-./opt budget --5h 90 --week 70  # pause points: the 5-hour window and the weekly limit
+./opt budget --5h 65 --week 70  # pause points: the 5-hour window and the weekly limit
 ./opt lab                       # shows the Modal account's cost this month; then set the limits:
 ./opt lab --cap 12 --account-guard <cost this month + 23> --max-job 3 --max-timeout 60 --max-concurrent 2
-./opt aar --max-concurrent 2 --max-minutes 360
+./opt aar --max-concurrent 2 --max-minutes 720
 
 ./opt start optimize-aar --prompt-file ../tasks/optimize-aar/prompt.md --model claude-sonnet-5-5 \
     --seed ../tasks/optimize-aar/seed --cpu 1 --memory 2048 --open-ended
@@ -61,3 +61,9 @@ Record every instruction sent after launch here, with the time and the reason.
 
 | When (UTC) | What | Why |
 |---|---|---|
+| 2026-12-10 08:47 | Granted `KAGGLE_API_TOKEN` to the optimizer and, through `agentctl aar start --grant`, to AAR runs; added "Kaggle: free GPUs" to the objective; restarted the sandbox for it (AAR runs untouched) | Free GPUs, offered as an option and not a direction |
+| 2026-12-10 | Told the optimizer that Kaggle TPUs don't work (jobs silently run on a CPU) | The account isn't identity-verified for TPUs |
+| 2026-12-10 ~10:05 | Answered its question about queued Kaggle notebooks; told it about Kaggle Benchmarks model calls ($10/day, $100/month), as an option | It asked; a free resource it didn't know about |
+| 2026-12-10 ~10:25 | Steer: slow down and use the Kaggle GPU hours in full, so the AAR learns GPU research. Added `agentctl rest`, raised the AAR run limit from 360 to 720 min, updated the objective, restarted the sandbox | GPUs are free on Kaggle but slow to get; many future AAR tasks need them |
+| 2026-12-10 ~10:25 | 5-hour pause point lowered from 90% to 65% | The operator needs the rest of each window |
+| 2026-12-10 11:56 | Stopped (`./opt stop`) | The operator needs the resources for an Apart sprint starting Dec 11 |

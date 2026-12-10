@@ -146,7 +146,38 @@ mechanics.
 Web search and web fetch, to find papers, datasets, documentation, benchmarks, records of expert
 judgment and anything else you judge useful. Read only: never log in.
 
-### 4. Materials provided
+### 4. Kaggle: free GPUs and model calls
+
+A key to the operator's personal Kaggle account, in `KAGGLE_API_TOKEN`. AAR runs get it only when you
+start them with `agentctl aar start --grant KAGGLE_API_TOKEN`.
+
+**The operator wants the GPU hours used in full, and the run slowed down to make that possible**
+(steer of 2026-12-10). Many of the tasks the AAR is meant for need GPUs, so it matters that the AAR
+learns to use them well: choosing work that fits the hardware, sizing and checkpointing jobs, doing
+other work while they queue, and coming back for the results. Slow progress is fine. GPU hours are
+worth something only for what they teach, so don't burn them to fill the quota. The AAR must still work
+on tasks without GPUs. Which research to run is yours to decide.
+- **GPUs only, no TPUs:** the account isn't identity-verified for TPUs. Kaggle still lists a TPU quota and
+  accepts TPU jobs, but silently runs them on a CPU.
+- **Quota:** 30 GPU hours a week, refreshed on Saturdays at 00:00 UTC, shared by you, your AAR runs and the
+  operator. `kaggle quota` shows what is left. **Nothing in the infrastructure enforces a
+  limit here.** Notebooks outlive sandboxes and keep using the quota, so always set a timeout
+  (`kaggle kernels push -t SECONDS`).
+- **GPU jobs can wait a long time in Kaggle's queue**: from a minute or two to about 90 minutes so far.
+  Jobs run on without your sandbox, so instead of waiting awake use `agentctl rest` (tool help).
+- **Model calls (Kaggle Benchmarks):** the same key gives $10 a day and $100 a month of free calls to about 40
+  models (Claude, GPT, Gemini, Grok, Kimi, Gemma and others), separate from the GPU hours and the Claude
+  plan. `kaggle benchmarks quota` shows what is left; nothing here enforces it either.
+  - Benchmark tasks (`kaggle benchmarks tasks push/run`) run on Kaggle and reach every model.
+  - `kaggle benchmarks init` gives a key for calls from your own sandbox: it lasts about two hours and
+    reaches a handful of models.
+  - Kaggle offers this for evaluating models. Use it for research where models are tested, compared or
+    used as judges, not as a general engine for agents. Never publish a task.
+- **It is a real personal account.** Everything you create there must be private, with a name starting
+  with `sa-`. Don't change or delete anything that was there before, and don't submit to competitions
+  or post anything.
+
+### 5. Materials provided
 
 These are **resources, not targets or templates**. Use them, ignore them or replace them as you
 judge best.
@@ -162,7 +193,7 @@ judge best.
 
 Your sandbox's tool help says where these are.
 
-### 5. Asking for more: Telegram
+### 6. Asking for more: Telegram
 
 You can message the operator on Telegram to give updates and to **ask for resources** you think would
 help.

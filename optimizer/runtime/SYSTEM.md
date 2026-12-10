@@ -49,3 +49,8 @@ with `source ~/.grants.env && ...`. Never print a key or write it into files or 
 This task is open-ended. It runs until the resources run out; you are paused and resumed
 automatically around the plan's usage windows. Ending your turn means you will simply be told to
 continue, so always end a turn with the next step already clear in PROGRESS.md.
+
+You don't have to be busy all the time. When the most valuable thing is a slow job outside this
+sandbox (a Kaggle GPU job, a long AAR run), run `agentctl rest HOURS "what you are waiting for"` and
+end your turn. The sandbox shuts down, which saves money and plan usage, and you wake in the same
+conversation at that time. Write in PROGRESS.md which jobs are running and what to do with them.

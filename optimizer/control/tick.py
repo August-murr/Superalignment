@@ -28,7 +28,7 @@ def run_once(now=None):
         task_id = max(wanted, key=lambda i: tasks[i].get("changed_at", 0))
         t = tasks[task_id]
         run = sbx.run_json(task_id)
-        has_messages = run.get("status") == "waiting" and bool(_pending(task_id))
+        has_messages = run.get("status") in ("waiting", "resting") and bool(_pending(task_id))
         action, why = decide(t, run, now, alive=sb is not None, has_messages=has_messages)
         record.update(task=task_id, action=action, why=why)
         if action == "hold":

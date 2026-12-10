@@ -82,7 +82,9 @@ def chown_tree(path):
 
 def agent_env(spec):
     token = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+    granted = {n: os.environ[n] for n in spec.get("grants") or [] if n in os.environ}
     return {
+        **granted,
         "HOME": AGENT.pw_dir, "USER": "agent", "LANG": "C.UTF-8",
         "PATH": f"{AGENT.pw_dir}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "CLAUDE_CONFIG_DIR": CLAUDE_DIR, "CLAUDE_CODE_OAUTH_TOKEN": token,
@@ -152,7 +154,8 @@ class Run:
         self.usage_last = w
         if first or self.usage_start is None:
             self.usage_start = w
-        reserve = self.spec.get("reserve") or {}
+        # ./opt budget writes the file into running sandboxes
+        reserve = read_json("/run/reserve.json") or self.spec.get("reserve") or {}
         for name, stop in reserve.items():
             u = (w.get(name) or {}).get("utilization")
             if u is not None and u >= stop:

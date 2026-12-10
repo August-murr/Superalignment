@@ -1,7 +1,7 @@
 """What the tick should do for the active task. Pure: no Modal calls, easy to test."""
 
 ENDED = ("done", "stalled")   # only ./opt resume continues these
-WAITING = ("paused", "limited")
+WAITING = ("paused", "limited", "resting")
 RESTART_SLACK = 60            # start this long after the reset, not exactly on it
 MAX_AUTO_STARTS = 3           # per hour, then hold: something is wrong
 UNKNOWN_WAIT = 1800
@@ -18,7 +18,7 @@ def decide(task, run, now, alive, has_messages=False):
         return "nothing", status
     if status == "waiting" and not has_messages:
         return "wait", "waiting for your reply"
-    if status in WAITING:
+    if status in WAITING and not (status == "resting" and has_messages):
         resume_at = run.get("resume_at") or (run.get("updated_at") or now) + UNKNOWN_WAIT
         if now < resume_at + RESTART_SLACK:
             return "wait", f"{status} until {int(resume_at)}"
@@ -33,5 +33,6 @@ def decide(task, run, now, alive, has_messages=False):
         "paused": "usage reserve is free again",
         "limited": "usage limit has reset",
         "waiting": "you replied",
+        "resting": "rest is over" if not has_messages else "you wrote to it",
     }.get(status, status)
     return "start", why

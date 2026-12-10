@@ -164,7 +164,7 @@ def make_app():
         ok, text, run_id = await run_in_threadpool(
             aar.start, task, tar, str(b.get("task") or ""), str(b.get("resources") or ""),
             float(b.get("minutes") or 60), str(b.get("model") or ""), str(b.get("label") or ""),
-            b.get("max_usage_points"), b.get("cpu"), b.get("memory"))
+            b.get("max_usage_points"), b.get("cpu"), b.get("memory"), b.get("grants") or ())
         return {"ok": ok, "text": text, "run_id": run_id, "running": active_runs(task)}
 
     @app.get("/aar/{task}/status")

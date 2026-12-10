@@ -57,6 +57,7 @@ SETUP_TIMEOUT = 900
 # Leave on our own before Modal's lifetime cap, when the lifetime is long enough.
 YIELD_BEFORE_END = 600
 
+REST_MIN_HOURS, REST_MAX_HOURS = 0.5, 12  # same as runtime/agentctl
 PAUSE_GRACE = 300  # time Claude gets to commit, send its summary and end its turn before a pause
 RESERVE_OVERRIDE = "/run/reserve.json"  # written by ./opt budget into a running sandbox
 
@@ -274,7 +275,7 @@ def send_outbox(deadline=None):
         if deadline and time.time() > deadline:
             return
         m = read_json(path)
-        if not m or m.get("kind") in ("done", "wait"):
+        if not m or m.get("kind") in ("done", "wait", "rest"):
             continue
         if not relay(m):
             return  # try again later, keep the order
@@ -301,14 +302,19 @@ def notify(text, kind="notice"):
 def inbox_loop(events):
     """Messages from you, written into /data/inbox by the web endpoint or at start."""
     os.makedirs(f"{INBOX}/done", exist_ok=True)
+    seen = set()
     while True:
         for path in sorted(glob.glob(f"{INBOX}/*.json")):
+            if path in seen:
+                continue
             m = read_json(path)
             if m:
-                events.put((None, {"type": "inbox", **m}))
+                # The main loop files it under done/ once Claude has it, so that one arriving while the
+                # sandbox shuts down is handed over at the next start.
+                seen.add(path)
+                events.put((None, {"type": "inbox", "path": path, **m}))
                 with open(f"{LOGS}/messages.jsonl", "a") as f:
                     f.write(json.dumps({**m, "direction": "in", "received_at": time.time()}) + "\n")
-            os.replace(path, f"{INBOX}/done/{os.path.basename(path)}")
         time.sleep(2)
 
 
@@ -449,7 +455,8 @@ def aar_request(req):
         import base64
         body = {"tar_b64": base64.b64encode(data).decode(), "task": task, "resources": resources,
                 "minutes": req.get("minutes", 60), "model": req.get("model", ""), "label": req.get("label", ""),
-                "max_usage_points": req.get("max_usage"), "cpu": req.get("cpu"), "memory": req.get("memory")}
+                "max_usage_points": req.get("max_usage"), "cpu": req.get("cpu"), "memory": req.get("memory"),
+                "grants": req.get("grants") or []}
         out = lab_json("POST", "start", body=json.dumps(body).encode(), timeout=300, base=AAR_URL,
                        ctype="application/json")
         return (0 if out.get("ok") else 1), out["text"] + "\n"
@@ -616,6 +623,15 @@ def archive(path, dest):
 
 # ------------------------------------------------------------------- the run
 
+def rest_until(m, now):
+    """When a rest asked for with agentctl rest ends. Bounded again here: the message file is the agent's."""
+    try:
+        hours = float(m.get("hours"))
+    except (TypeError, ValueError):
+        hours = 1.0
+    return now + min(max(hours, REST_MIN_HOURS), REST_MAX_HOURS) * 3600
+
+
 class Runner:
     def __init__(self):
         self.task = read_json(f"{STATE}/task.json")
@@ -640,11 +656,12 @@ class Runner:
         self.assistant_events = 0
         self.result_seen = False
         self.resumed = False
+        self.rest_until = None
         self.last_backup = time.time()
         self.checkpoint_lock = threading.Lock()
 
     def save(self, status, reason=None, **extra):
-        if status not in ("paused", "limited"):
+        if status not in ("paused", "limited", "resting"):
             self.run.pop("resume_at", None)
         # time per sandbox, for the compute cost (a hard kill loses at most the time since the last save)
         self.run.setdefault("sandbox_seconds", {})[self.sandbox_key()] = round(time.time() - STARTED)
@@ -671,6 +688,7 @@ class Runner:
             "yielded": "the sandbox reached its maximum lifetime",
             "paused": "paused to keep a usage reserve; usage is available again",
             "limited": "the plan's usage limit was reached; it has reset",
+            "resting": f"you rested with agentctl rest: {self.prev_reason}",
         }.get(self.prev_status, self.prev_reason or self.prev_status or "unknown")
         now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
         if self.prev_status == "waiting":
@@ -772,11 +790,13 @@ class Runner:
         return p.stdout.strip() if p.returncode == 0 else None
 
     def signal(self):
-        """("done" | "wait", text) if Claude ran agentctl done or wait."""
+        """("done" | "wait" | "rest", text) if Claude ran agentctl done, wait or rest. Sets self.rest_until."""
         for path in sorted(glob.glob(f"{OUTBOX}/*.json")):
             m = read_json(path)
-            if m and m.get("kind") in ("done", "wait"):
+            if m and m.get("kind") in ("done", "wait", "rest"):
                 os.remove(path)
+                if m["kind"] == "rest":
+                    self.rest_until = rest_until(m, time.time())
                 return m["kind"], m["text"]
         return None
 
@@ -990,6 +1010,7 @@ class Runner:
                 when = time.strftime("%H:%M UTC", time.gmtime(ev.get("at") or time.time()))
                 self.send(f"Message from the user on Telegram (sent {when}):\n\n{ev['text']}\n\n"
                           "This doesn't pause your work: take it into account and carry on.")
+                os.replace(ev["path"], f"{INBOX}/done/{os.path.basename(ev['path'])}")
                 self.run["turns_without_commit"] = 0  # answering a message is not a stall
                 nudge_at = None
                 continue
@@ -1029,6 +1050,11 @@ class Runner:
                 sig = self.signal()
                 if sig and sig[0] == "done" and self.refuse_early_done():
                     continue
+                if sig and sig[0] == "rest":
+                    if self.limit:  # the usage pause comes first
+                        return self.finish_limited()
+                    self.run["turns_without_commit"] = 0  # resting is not a stall
+                    return self.finish("resting", sig[1], resume_at=self.rest_until)
                 if sig:
                     return self.finish("done" if sig[0] == "done" else "waiting", sig[1])
                 if ev.get("is_error") and not self.limit:
@@ -1146,6 +1172,7 @@ class Runner:
             "limited": f"😴 {reason}. Continues automatically around {when(extra.get('resume_at'))}.",
             "crashed": f"⚠️ Stopped by an error: {reason}. It will be restarted automatically (at most 3 times an hour).",
             "waiting": f"⏸️ Nothing left to do without your answer ({reason}). Reply here and it continues.",
+            "resting": f"😴 Resting: {reason}. Continues around {when(extra.get('resume_at'))}, or when you write.",
             "stalled": f"⚠️ Stopped: {reason}. It won't restart by itself. Continue with ./opt resume {TASK_ID}.",
         }.get(status)
         if text:

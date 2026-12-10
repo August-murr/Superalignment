@@ -11,7 +11,8 @@ agent can write, and the money they cost counts against the same budget as lab j
   the AAR could write.
 
 Each run's sandbox mounts its own folder of the AAR volume at /aar (layout: runtime/aar_runner.py). It
-has the Claude token and nothing else: no relay, no Telegram, no Modal credentials.
+has the Claude token, plus keys the operator allowed for AAR runs when the optimizer asks for them
+(agentctl aar start --grant VAR). Never the relay, Telegram or Modal credentials.
 """
 import io
 import json
@@ -84,8 +85,9 @@ def _sandbox(r):
 
 
 def start(task, tar_bytes, task_text, resources_text, minutes, model="", label="", max_usage_points=None,
-          cpu=None, memory=None):
-    """Start a run. Returns (ok, text, run_id or None)."""
+          cpu=None, memory=None, grants=()):
+    """Start a run. Returns (ok, text, run_id or None). GRANTS: names of keys the run gets; only those
+    the operator allowed for AAR runs (./opt grant VAR --aar)."""
     from . import lab
 
     p = policy()
@@ -102,6 +104,11 @@ def start(task, tar_bytes, task_text, resources_text, minutes, model="", label="
                        f"resources texts at most {MAX_TEXT} characters each."), None
     if model and not re.fullmatch(r"[a-z0-9.\-\[\]]{1,60}", model):
         return False, "Bad model name.", None
+    grants = sorted({str(g) for g in grants or ()})
+    allowed = set(sbx.state().get("aar_grants") or []) & set(sbx.state().get("grants") or [])
+    if set(grants) - allowed:
+        return False, (f"Refused: not granted to AAR runs: {', '.join(sorted(set(grants) - allowed))}. "
+                       f"Available: {', '.join(sorted(allowed)) or 'none'}."), None
     settle_all()
     mine = runs()
     active = [i for i, r in mine.items() if r.get("status") not in ENDED]
@@ -122,10 +129,11 @@ def start(task, tar_bytes, task_text, resources_text, minutes, model="", label="
     deadline = now + minutes * 60
     reserve_pts = sbx.reserve()
     spec = {"id": run_id, "task": task, "model": model, "deadline": deadline, "minutes": minutes, "label": label,
-            "reserve": reserve_pts, "max_usage_points": max_usage_points, "created": now}
+            "reserve": reserve_pts, "max_usage_points": max_usage_points, "created": now,
+            "grants": grants}
     r = {"task": task, "label": label[:200], "model": model, "minutes": minutes, "cpu": cpu, "memory": memory,
          "rate": rt, "created": now, "deadline": deadline, "status": "starting", "reserved": reserve, "cost": None,
-         "max_usage_points": max_usage_points}
+         "max_usage_points": max_usage_points, "grants": grants}
     put(run_id, r)  # reserved before anything can spend
     folder = _folder(task, run_id)
     try:
@@ -141,7 +149,7 @@ def start(task, tar_bytes, task_text, resources_text, minutes, model="", label="
         sb = modal.Sandbox.create(
             "python3", "/opt/runtime/aar_runner.py", app=app, image=modal.Image.from_id(image_id),
             cpu=cpu, memory=memory, timeout=int(minutes * 60 + 600),
-            secrets=[modal.Secret.from_name(names.CLAUDE_SECRET)],
+            secrets=[modal.Secret.from_name(n) for n in (names.CLAUDE_SECRET, *map(names.grant_secret, grants))],
             volumes={"/aar": names.aar_volume().with_mount_options(sub_path=folder)},
             tags={"aar": run_id, "task": task})
     except Exception as e:

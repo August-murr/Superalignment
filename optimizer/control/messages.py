@@ -28,7 +28,7 @@ def deliver_pending(task_id, sb):
     """Write queued messages into the running sandbox. Returns how many."""
     n = 0
     st = sbx.state()
-    for key, m in sorted(pending(task_id).items(), key=lambda kv: kv[1]["id"]):
+    for key, m in sorted(pending(task_id).items(), key=lambda kv: kv[1]["at"]):
         sb.filesystem.write_text(json.dumps(m), f"/data/inbox/{m['id']}.json")
         del st[key]
         n += 1
@@ -46,7 +46,7 @@ def flush_outbox(task_id):
     sent = 0
     for path in sorted(entries):
         m = json.loads(b"".join(vol.read_file(path)))
-        if m.get("kind") not in ("done", "wait"):  # the runner reports these itself
+        if m.get("kind") not in ("done", "wait", "rest"):  # the runner reports these itself
             send_once(task_id, m)
             sent += 1
         vol.remove_file(path)
